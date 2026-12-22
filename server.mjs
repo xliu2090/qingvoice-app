@@ -624,13 +624,93 @@ async function handleMimoVoices(req, res, url) {
 // ---------- True Unlimited-Runtime Background Jobs (/api/jobs) ----------
 const jobs = new Map();
 
+function buildWavHeader(dataBytes, sampleRate) {
+  const buf = Buffer.alloc(44);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE((dataBytes + 36) >>> 0, 4);
+  buf.write("WAVEfmt ", 8, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate >>> 0, 24);
+  buf.writeUInt32LE((sampleRate * 2) >>> 0, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes >>> 0, 40);
+  return buf;
+}
+
+function pipeFileToRes(filePath, res) {
+  return new Promise((resolve, reject) => {
+    if (res.destroyed || res.writableEnded) return resolve();
+    const rs = fs.createReadStream(filePath);
+    const cleanup = () => {
+      rs.removeAllListeners();
+      res.off("close", onClose);
+      res.off("error", onErr);
+    };
+    const onClose = () => {
+      rs.destroy();
+      cleanup();
+      resolve();
+    };
+    const onErr = (err) => {
+      rs.destroy();
+      cleanup();
+      reject(err);
+    };
+    res.on("close", onClose);
+    res.on("error", onErr);
+    rs.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+    rs.on("data", (chunk) => {
+      if (res.destroyed || res.writableEnded) {
+        rs.destroy();
+        return;
+      }
+      if (!res.write(chunk)) {
+        rs.pause();
+        res.once("drain", () => {
+          if (!rs.destroyed) rs.resume();
+        });
+      }
+    });
+    rs.on("end", () => {
+      cleanup();
+      resolve();
+    });
+  });
+}
+
 function cleanupOldJobs() {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const finished = [];
   for (const [id, job] of jobs) {
     if (job.updatedAt < cutoff) {
       job.cancelled = true;
       jobs.delete(id);
       void fsp.rm(path.join(JOBS_DIR, id), { recursive: true, force: true });
+    } else if (job.status !== "running") {
+      finished.push([id, job]);
+    }
+  }
+  if (finished.length > 0) {
+    finished.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    let keptBytes = 0;
+    const MAX_FINISHED_BYTES = 500 * 1024 * 1024;
+    for (let i = 0; i < finished.length; i++) {
+      const [id, job] = finished[i];
+      const sz = job.totalBytes || 0;
+      if (i > 0 && (i >= 15 || keptBytes + sz > MAX_FINISHED_BYTES)) {
+        job.cancelled = true;
+        jobs.delete(id);
+        void fsp.rm(path.join(JOBS_DIR, id), { recursive: true, force: true });
+      } else {
+        keptBytes += sz;
+      }
     }
   }
 }
@@ -748,12 +828,16 @@ async function runJobUnlimited(job) {
     if (job.cancelled || job.status === "error") return;
     const b64 = await synthesizeJobChunk(job, job.pieces[idx], job.ctrl.signal);
     if (job.cancelled) return;
-    await fsp.writeFile(path.join(jobDir, `c_${idx}.txt`), b64, "ascii");
+    const raw = Buffer.from(b64, "base64");
+    await fsp.writeFile(path.join(jobDir, `c_${idx}.bin`), raw);
+    job.chunkSizes[idx] = raw.byteLength;
+    job.totalBytes = job.chunkSizes.reduce((acc, n) => acc + n, 0);
     ready.add(idx);
     while (ready.has(job.done)) job.done++;
     job.updatedAt = Date.now();
     if (job.done >= job.total) {
       job.status = "done";
+      cleanupOldJobs();
     }
   };
 
@@ -800,30 +884,77 @@ async function handleJobs(req, res, url) {
       if (!Number.isInteger(idx) || idx < 0 || idx >= job.total) {
         return sendError(res, "分段编号无效", 400);
       }
-      const chunkPath = path.join(JOBS_DIR, id, `c_${idx}.txt`);
+      const binPath = path.join(JOBS_DIR, id, `c_${idx}.bin`);
       try {
-        const b64 = await fsp.readFile(chunkPath, "ascii");
+        const raw = await fsp.readFile(binPath);
         res.writeHead(200, {
           "Cache-Control": "public, max-age=86400",
           "X-Content-Type-Options": "nosniff",
-          "Content-Type": "text/plain; charset=ascii",
-          "X-Audio-Encoding": "base64",
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(raw.byteLength),
         });
-        return res.end(b64);
+        return res.end(raw);
       } catch {
         return sendError(res, "分段尚未就绪", 404);
       }
     }
 
+    if (url.searchParams.get("file") === "1") {
+      if (job.status !== "done") {
+        return sendError(res, "任务尚未完成", 409);
+      }
+      const jobDir = path.join(JOBS_DIR, id);
+      let totalBytes = 0;
+      const paths = [];
+      try {
+        for (let i = 0; i < job.total; i++) {
+          const fp = path.join(jobDir, `c_${i}.bin`);
+          const st = await fsp.stat(fp);
+          totalBytes += st.size;
+          paths.push(fp);
+        }
+      } catch {
+        return sendError(res, "成品音频文件已过期或损坏", 404);
+      }
+      if (!totalBytes) return sendError(res, "音频数据为空", 404);
+      const isWav = job.mime === "audio/wav";
+      const contentLength = isWav ? 44 + totalBytes : totalBytes;
+      const ext = isWav ? "wav" : "mp3";
+      const safeName = encodeURIComponent(
+        `轻声配音-${(job.voiceName || "音频").replace(/[\\/:*?"<>|]/g, "")}.${ext}`,
+      );
+      res.writeHead(200, {
+        "Content-Type": job.mime,
+        "Content-Length": String(contentLength),
+        "Content-Disposition": `attachment; filename="qingvoice.${ext}"; filename*=UTF-8''${safeName}`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      try {
+        if (isWav) {
+          res.write(buildWavHeader(totalBytes, job.rate));
+        }
+        for (const fp of paths) {
+          if (res.destroyed || res.writableEnded) return;
+          await pipeFileToRes(fp, res);
+        }
+        if (!res.destroyed && !res.writableEnded) res.end();
+      } catch {
+        if (!res.destroyed && !res.writableEnded) res.destroy();
+      }
+      return;
+    }
+
+    const includeFull = url.searchParams.get("full") === "1" || job.status === "done";
     return sendJson(res, {
       job: {
         id: job.id,
         provider: job.provider,
         voiceName: job.voiceName,
-        script: job.script,
-        p: job.p,
+        ...(includeFull ? { script: job.script, p: job.p } : {}),
         total: job.total,
         done: job.done,
+        totalBytes: job.totalBytes || 0,
         status: job.status,
         error: job.error,
         mime: job.mime,
@@ -834,14 +965,14 @@ async function handleJobs(req, res, url) {
 
   if (req.method === "POST") {
     try {
-      const x = JSON.parse(await readBody(req, 512 * 1024));
+      const x = JSON.parse(await readBody(req, 2 * 1024 * 1024));
       const provider = x.provider === "mimo" ? "mimo" : x.provider === "tc" ? "tc" : "";
       if (!provider) return sendError(res, "该引擎不支持后台任务");
       const pieces = Array.isArray(x.pieces)
         ? x.pieces.map((s) => String(s || "").trim()).filter(Boolean)
         : [];
-      if (!pieces.length || pieces.length > 200) {
-        return sendError(res, "文稿分段无效或超过上限（200 段）");
+      if (!pieces.length || pieces.length > 600) {
+        return sendError(res, "文稿分段无效或超过上限（600 段）");
       }
       const p = x.p || {};
       const rate =
@@ -856,7 +987,7 @@ async function handleJobs(req, res, url) {
         id,
         provider,
         voiceName: String(x.voiceName || "").slice(0, 48),
-        script: String(x.script || "").slice(0, 60000),
+        script: String(x.script || "").slice(0, 120000),
         p: {
           model: Number(p.model) || 0,
           voice: String(p.voice || ""),
@@ -869,6 +1000,8 @@ async function handleJobs(req, res, url) {
           hz: rate,
         },
         pieces,
+        chunkSizes: new Array(pieces.length).fill(0),
+        totalBytes: 0,
         total: pieces.length,
         done: 0,
         status: "running",
@@ -887,6 +1020,7 @@ async function handleJobs(req, res, url) {
           id: job.id,
           total: job.total,
           done: 0,
+          totalBytes: 0,
           status: job.status,
           mime: job.mime,
           rate: job.rate,
@@ -950,7 +1084,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   if (url.pathname === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain" });
-    return res.end("ok v2");
+    return res.end("ok v3");
   }
   if (url.pathname === "/api/audio") {
     return handleAudio(req, res);
