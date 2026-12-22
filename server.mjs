@@ -90,7 +90,7 @@ function signTencent(body, secretId, secretKey) {
   };
 }
 
-async function fetchWithRetry(url, init, maxRetries = 3) {
+async function fetchWithRetry(url, init, maxRetries = 5) {
   let res;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const signal = init.signal || AbortSignal.timeout(180000);
@@ -101,11 +101,22 @@ async function fetchWithRetry(url, init, maxRetries = 3) {
     if (attempt < maxRetries) {
       const retryAfter = Number(res.headers.get("retry-after") || "0");
       const delayMs =
-        retryAfter > 0 && retryAfter <= 10 ? retryAfter * 1000 : 1500 * (attempt + 1);
+        retryAfter > 0 && retryAfter <= 15 ? retryAfter * 1000 : 2000 * (attempt + 1);
       await sleep(delayMs);
     }
   }
   return res;
+}
+
+// Global mutex for mimo-v2.5-tts-voiceclone (Xiaomi enforces concurrency = 1 per account)
+let voiceCloneQueue = Promise.resolve();
+function withVoiceCloneLock(fn) {
+  const run = voiceCloneQueue.then(fn, fn);
+  voiceCloneQueue = run.then(
+    () => sleep(350),
+    () => sleep(350),
+  );
+  return run;
 }
 
 function sendJson(res, obj, status = 200) {
@@ -690,23 +701,25 @@ async function synthesizeJobChunk(job, text, signal) {
     ...(cues.length ? [{ role: "user", content: cues.join(" ") }] : []),
     { role: "assistant", content: assistantText },
   ];
-  const up = await fetchWithRetry("https://api.xiaomimimo.com/v1/chat/completions", {
-    method: "POST",
-    signal,
-    headers: {
-      Authorization: "Bearer " + MIMO_KEY(),
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: isCustom ? "mimo-v2.5-tts-voiceclone" : "mimo-v2.5-tts",
-      stream: false,
-      messages,
-      audio: {
-        format: p.mode === "wav" ? "pcm16" : "mp3",
-        voice: resolvedVoice,
+  const doFetch = () =>
+    fetchWithRetry("https://api.xiaomimimo.com/v1/chat/completions", {
+      method: "POST",
+      signal,
+      headers: {
+        Authorization: "Bearer " + MIMO_KEY(),
+        "Content-Type": "application/json",
       },
-    }),
-  });
+      body: JSON.stringify({
+        model: isCustom ? "mimo-v2.5-tts-voiceclone" : "mimo-v2.5-tts",
+        stream: false,
+        messages,
+        audio: {
+          format: p.mode === "wav" ? "pcm16" : "mp3",
+          voice: resolvedVoice,
+        },
+      }),
+    });
+  const up = isCustom ? await withVoiceCloneLock(doFetch) : await doFetch();
   const rawText = await up.text();
   if (!up.ok) {
     if (up.status === 429) {
@@ -746,8 +759,10 @@ async function runJobUnlimited(job) {
 
   try {
     let nextIdx = 0;
-    // First 2 chunks run concurrently (150ms stagger), chunks 2+ run strictly sequentially!
-    if (job.total >= 2) {
+    const isVoiceClone =
+      job.provider === "mimo" && String(job.p?.voice || "").startsWith("mv_");
+    // Xiaomi enforces concurrency=1 for mimo-v2.5-tts-voiceclone; only run chunks 0 & 1 concurrently for Tencent & official MiMo presets
+    if (!isVoiceClone && job.total >= 2) {
       const tasks = [runChunk(0, 0), runChunk(1, 150)];
       nextIdx = 2;
       const results = await Promise.allSettled(tasks);
@@ -756,7 +771,7 @@ async function runJobUnlimited(job) {
     }
     for (let i = nextIdx; i < job.total; i++) {
       if (job.cancelled) return;
-      if (job.provider === "mimo" && i > 0) await sleep(250);
+      if (job.provider === "mimo" && i > 0) await sleep(350);
       await runChunk(i, 0);
     }
     if (!job.cancelled) {
@@ -935,7 +950,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   if (url.pathname === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain" });
-    return res.end("ok");
+    return res.end("ok v2");
   }
   if (url.pathname === "/api/audio") {
     return handleAudio(req, res);
